@@ -1,0 +1,1071 @@
+diff --git a/include/cache/evset.h b/include/cache/evset.h
+index 275846c..317ba62 100644
+--- a/include/cache/evset.h
++++ b/include/cache/evset.h
+@@ -270,6 +270,8 @@ typedef struct _evset {
+     EVCands *cands;
+     EVBuildConfig *config;
+     cache_param *target_cache;
++    i64 para_threshold;
++    bool valid;
+ } EVSet;
+ 
+ EVSet *evset_new(u32 offset, EVBuildConfig *config, cache_param *cache,
+diff --git a/include/cache/monitor.h b/include/cache/monitor.h
+index 2e2a95c..6bff174 100644
+--- a/include/cache/monitor.h
++++ b/include/cache/monitor.h
+@@ -15,12 +15,11 @@ typedef struct {
+ } sender_switched_out;
+ 
+ static inline void pprint_cache_acc_recs(cache_acc_rec *recs, size_t n_recs) {
+-    for (size_t n = 0; n < n_recs; n++) {
+-        printf("Recv %2lu: tsc: %lu; aux: %u; iters: %lu; lat: %u; "
+-               "blind: %u\n",
+-               n, recs[n].tsc, recs[n].aux, recs[n].iters, recs[n].lat,
+-               recs[n].blindspot);
++    for (size_t n = 1; n < n_recs; n++) {
++        printf("%lu ", recs[n].tsc - recs[n - 1].tsc);
+     }
++    printf("\n");
++    fflush(stdout);
+ }
+ 
+ static __always_inline
+@@ -141,6 +140,9 @@ void prime_skx_sf_evset_ps_sense(evchain *chain1, evchain *chain2,
+ void prime_skx_sf_evset_ps_flush(EVSet *evset, evchain *chain, u32 arr_repeat,
+                                  u32 l2_repeat);
+ 
++i64 evset_self_calibrate_para_probe_lat(EVSet *evset, u32 arr_repeat,
++                             u32 l2_repeat, double bad_thresh_ratio);
++
+ i64 calibrate_para_probe_lat(u8 *target, EVSet *evset, u32 arr_repeat,
+                              u32 l2_repeat, double bad_thresh_ratio);
+ 
+diff --git a/libs/cache/evset.c b/libs/cache/evset.c
+index 398b0ae..2ea87a0 100644
+--- a/libs/cache/evset.c
++++ b/libs/cache/evset.c
+@@ -1549,7 +1549,7 @@ EVSet **build_evsets_at(u32 offset, EVBuildConfig *conf, cache_param *cache,
+ 
+         evset = build_evset_generic(target, conf, cache, cands);
+         if (lower_cache && lower_conf) {
+-            printf("\rProgress: %lu/%lu; L2 selection: %.2fms", i, n_evsets,
++            _info("\rProgress: %lu/%lu; L2 selection: %.2fms", i, n_evsets,
+                    l2_time_ns / 1e6);
+         }
+ 
+@@ -1600,7 +1600,7 @@ l2_ev_fail:
+                             llc_addr_hash(evset->addrs[k]));
+                     }
+                 }
+-                _error("Cannot find the next target: cands size: %lu; addr: %lu\n",
++                _info("Cannot find the next target: cands size: %lu; addr: %lu\n",
+                        cands->size, acc_cnt);
+                 _evset_stats.no_next += (n_evsets - (i + 1));
+                 break;
+diff --git a/libs/cache/monitor.c b/libs/cache/monitor.c
+index cc5bdcd..2b58a24 100644
+--- a/libs/cache/monitor.c
++++ b/libs/cache/monitor.c
+@@ -187,23 +187,23 @@ static i64 calibrate_probe_lat(u8 *target, EVSet *evset, u32 arr_repeat,
+         otc += no_acc_lats[i] > thresh;
+         utc += acc_lats[i] < thresh;
+     }
+-    _info("%s: no access: %ld; has access: %ld; threshold: %ld; otc: %u; utc: "
+-          "%u\n",
+-          name, no_acc_lat, acc_lat, thresh, otc, utc);
+-
+-    fprintf(stderr, "%s: max no acc:", name);
+-    for (u32 i = 0; i < 20 && i < n_repeat; i++) {
+-        fprintf(stderr, " %ld", no_acc_lats[n_repeat - 1 - i]);
+-    }
+-    fprintf(stderr, "\n%s: min acc:", name);
+-    for (u32 i = 0; i < 20 && i < n_repeat; i++) {
+-        fprintf(stderr, " %ld", acc_lats[i]);
+-    }
+-    fprintf(stderr, "\n\n");
++    // _info("%s: no access: %ld; has access: %ld; threshold: %ld; otc: %u; utc: "
++    //       "%u\n",
++    //       name, no_acc_lat, acc_lat, thresh, otc, utc);
++
++    // fprintf(stderr, "%s: max no acc:", name);
++    // for (u32 i = 0; i < 20 && i < n_repeat; i++) {
++    //     fprintf(stderr, " %ld", no_acc_lats[n_repeat - 1 - i]);
++    // }
++    // fprintf(stderr, "\n%s: min acc:", name);
++    // for (u32 i = 0; i < 20 && i < n_repeat; i++) {
++    //     fprintf(stderr, " %ld", acc_lats[i]);
++    // }
++    // fprintf(stderr, "\n\n");
+ 
+     u64 bad_thresh = n_repeat * bad_thresh_ratio;
+     if (otc > bad_thresh || utc > bad_thresh) {
+-        _warn("Bad threshold!\n");
++        // _warn("Bad threshold!\n");
+         thresh = 0; // bad threshold
+     }
+ 
+@@ -212,6 +212,19 @@ static i64 calibrate_probe_lat(u8 *target, EVSet *evset, u32 arr_repeat,
+     return thresh;
+ }
+ 
++i64 evset_self_calibrate_para_probe_lat(EVSet *evset, u32 arr_repeat,
++                             u32 l2_repeat, double bad_thresh_ratio) {
++    u8 *target = evset->addrs[0];
++    evset->addrs++;
++    evset->size--;
++    i64 thresh = calibrate_probe_lat(target, evset, arr_repeat, l2_repeat,
++                               bad_thresh_ratio, "Para Probe",
++                               probe_skx_sf_evset_para);
++    evset->addrs--;
++    evset->size++;
++    return thresh;
++}
++
+ i64 calibrate_para_probe_lat(u8 *target, EVSet *evset, u32 arr_repeat,
+                              u32 l2_repeat, double bad_thresh_ratio) {
+     return calibrate_probe_lat(target, evset, arr_repeat, l2_repeat,
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 947b4e3..739fa58 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -9,3 +9,21 @@ target_link_libraries(osc-activity PUBLIC "CACHE" m pthread)
+ 
+ add_executable(osc-covert osc-covert.c)
+ target_link_libraries(osc-covert PUBLIC "CACHE" m pthread PMU)
++
++add_executable(osc-covert-multi osc-covert-multi.c)
++target_link_libraries(osc-covert-multi PUBLIC "CACHE" m pthread PMU)
++
++add_executable(ladder ladder.c)
++
++target_link_libraries(ladder PUBLIC
++    noise-thread
++    CACHE
++    m
++    pthread
++    PMU
++)
++add_library(noise-thread STATIC noise-thread.c)
++
++target_link_libraries(noise-thread PUBLIC
++    pthread
++)
+\ No newline at end of file
+diff --git a/src/ladder.c b/src/ladder.c
+new file mode 100644
+index 0000000..a9415df
+--- /dev/null
++++ b/src/ladder.c
+@@ -0,0 +1,156 @@
++#include <string.h>
++#include <unistd.h>
++#include <stdio.h>
++#include <sys/mman.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include "noise-thread.h"
++
++#define PAGE_SIZE   (1ull << 12)  // 4 KB
++#define CL_SIZE     (1ull << 6)   // 64 B
++
++static uint8_t  *target       = NULL;
++static uint32_t  index_off    = 0;
++static char     *secret       = NULL;
++static uint64_t  sleep_len    = 0;
++static uint64_t  period       = 4850;
++static uint64_t  noise_cycles = 0;
++
++static inline void maccess(const void *p) {
++    volatile unsigned char tmp = *(volatile const unsigned char *)p;
++    (void)tmp;
++}
++
++/* 
++ * Branchless masking-style conditional access:
++ * - Always executes the same instruction sequence
++ * - Selects address via mask (target vs dummy)
++ * - Still leaks because only 'target' maps to the monitored cache line
++ */
++static inline void maccess_masked(const void *target_addr,
++                                  const void *dummy_addr,
++                                  uint8_t bit)
++{
++    uintptr_t mask = -(uintptr_t)bit;  // 0x00..00 or 0xFF..FF
++
++    uintptr_t t = (uintptr_t)target_addr;
++    uintptr_t d = (uintptr_t)dummy_addr;
++
++    /* Select address without branching */
++    uintptr_t addr = (t & mask) | (d & ~mask);
++
++    maccess((const void *)addr);
++}
++
++static inline void wait_cycles(uint64_t n) {
++    uint64_t end = __builtin_ia32_rdtsc() + n - 50;
++    while (__builtin_ia32_rdtsc() < end);
++}
++
++static char *hex_to_bytes(const char *hex) {
++    size_t len = strlen(hex);
++    if (len % 2 != 0) {
++        fprintf(stderr, "Hex string must have even length\n");
++        exit(EXIT_FAILURE);
++    }
++
++    size_t out_len = len / 2;
++    char *buf = malloc(out_len + 1);
++    if (!buf) { perror("malloc"); exit(EXIT_FAILURE); }
++
++    for (size_t i = 0; i < out_len; i++) {
++        unsigned int byte;
++        if (sscanf(hex + 2*i, "%2x", &byte) != 1) {
++            fprintf(stderr, "Invalid hex input\n");
++            exit(EXIT_FAILURE);
++        }
++        buf[i] = (char)byte;
++    }
++    buf[out_len] = '\0';
++    return buf;
++}
++
++static void parse_args(int argc, char **argv) {
++    int opt;
++    while ((opt = getopt(argc, argv, "o:k:t:p:s:")) != -1) {
++        switch (opt) {
++            case 'o': index_off    = strtoul(optarg, NULL, 10); break;
++            case 'k': secret       = hex_to_bytes(optarg); break;
++            case 't': sleep_len    = strtoull(optarg, NULL, 10); break;
++            case 'p': period       = strtoull(optarg, NULL, 10); break;
++            case 's': noise_cycles = strtoull(optarg, NULL, 10); break;
++            default:
++                fprintf(stderr,
++                        "Usage: %s -o <offset> -k <hexkey> [-t sleep_len] [-p period] [-s noise]\n",
++                        argv[0]);
++                exit(EXIT_FAILURE);
++        }
++    }
++
++    if (!secret) {
++        fprintf(stderr, "No secret provided\n");
++        exit(EXIT_FAILURE);
++    }
++}
++
++static void setup(uint8_t **dummy_out) {
++    uint8_t *page = mmap(NULL, PAGE_SIZE,
++                         PROT_READ | PROT_WRITE,
++                         MAP_PRIVATE | MAP_ANONYMOUS,
++                         -1, 0);
++    if (page == MAP_FAILED) { perror("mmap"); exit(EXIT_FAILURE); }
++
++    memset(page, 'a', PAGE_SIZE);
++
++    uint32_t line_index = index_off % (PAGE_SIZE / CL_SIZE);
++    target = page + (line_index * CL_SIZE);
++
++    /* Dummy address on a different cache line */
++    uint32_t dummy_index = (line_index + 1) % (PAGE_SIZE / CL_SIZE);
++    *dummy_out = page + (dummy_index * CL_SIZE);
++}
++
++static void transmit_secret(uint8_t *dummy) {
++    while (1) {
++        for (const char *p = secret; *p; p++) {
++            uint8_t byte = (uint8_t)*p;
++
++            for (int bit = 7; bit >= 0; bit--) {
++                uint8_t bitval = (byte >> bit) & 1;
++
++                /*
++                 * Constant-time property:
++                 * - No branches on secret data
++                 * - Same instruction sequence for every bit
++                 * - Same number of memory accesses
++                 *
++                 * Leakage:
++                 * - Access resolves to either 'target' or 'dummy'
++                 * - Only 'target' is observable by attacker
++                 */
++                maccess_masked(target, dummy, bitval);
++
++                wait_cycles(period);
++            }
++        }
++
++        wait_cycles(period * sleep_len);
++    }
++}
++
++int main(int argc, char **argv) {
++    parse_args(argc, argv);
++
++    uint8_t *dummy = NULL;
++    setup(&dummy);
++
++    if (noise_cycles)
++        noise_start(target, noise_cycles);
++
++    transmit_secret(dummy);
++
++    if (noise_cycles)
++        noise_stop();
++
++    return 0;
++}
+\ No newline at end of file
+diff --git a/src/noise-thread.c b/src/noise-thread.c
+new file mode 100644
+index 0000000..93a71e5
+--- /dev/null
++++ b/src/noise-thread.c
+@@ -0,0 +1,46 @@
++#include "noise-thread.h"
++
++#include <pthread.h>
++#include <sched.h>
++#include <stdlib.h>
++#include <time.h>
++
++static pthread_t tid;
++static void *target_ptr;
++static uint64_t sleep_cycles;
++
++static inline void maccess(void *p) {
++    *(volatile unsigned char *)p;
++}
++
++static inline void wait_cycles(uint64_t n) {
++    uint64_t rand_val;
++    __asm__ (
++        "rdrand %0"
++        : "=r" (rand_val)
++        :
++        : "cc"
++    );
++    uint64_t end = __builtin_ia32_rdtsc() + (n >> 1) + rand_val % n;
++    while (__builtin_ia32_rdtsc() < end);
++}
++
++static void *noise_fn(void *arg) {
++    (void)arg;
++    while (1) {
++        maccess(target_ptr);
++        wait_cycles(sleep_cycles);
++    }
++    return NULL;
++}
++
++int noise_start(void *target_addr, uint64_t cycles) {
++    target_ptr = target_addr;
++    sleep_cycles = cycles;
++    pthread_create(&tid, NULL, noise_fn, NULL);
++    return 0;
++}
++
++void noise_stop(void) {
++    pthread_join(tid, NULL);
++}
+\ No newline at end of file
+diff --git a/src/noise-thread.h b/src/noise-thread.h
+new file mode 100644
+index 0000000..7390643
+--- /dev/null
++++ b/src/noise-thread.h
+@@ -0,0 +1,10 @@
++#ifndef NOISE_THREAD_H
++#define NOISE_THREAD_H
++
++#include <stdint.h>
++
++int noise_start(void *target_addr, uint64_t sleep_cycles);
++
++void noise_stop(void);
++
++#endif
+\ No newline at end of file
+diff --git a/src/osc-covert-multi.c b/src/osc-covert-multi.c
+new file mode 100644
+index 0000000..024c6f6
+--- /dev/null
++++ b/src/osc-covert-multi.c
+@@ -0,0 +1,531 @@
++#include "core.h"
++#include "sync.h"
++#include "cache/cache.h"
++#include <getopt.h>
++#include "osc-common.h"
++#include <execinfo.h>
++#include <signal.h>
++#include <unistd.h>
++#include <stdio.h>
++#include <stdlib.h>
++
++static u64 n_emits = 100, len_tsc = 1e6;
++static double bad_threshold_ratio = 0.08;
++static u32 l2_repeat = 1, array_repeat = 12;
++static helper_thread_ctrl hctrl;
++
++static evset_algorithm evalgo = EVSET_ALGO_DEFAULT;
++static double cands_scaling = 3;
++static size_t extra_cong = 1;
++static size_t max_tries = 10, max_backtrack = 20, max_timeout = 0;
++static size_t total_runtime_limit = 0;
++static bool l2_filter = true;
++static size_t num_l2sets;
++static size_t l3_cnt;
++#define NUM_OFFSETS (PAGE_SIZE / CL_SIZE)
++
++struct victim {
++    u32 idx;
++    u32 offset;
++    EVSet ***sf_evsets;
++    u8 *target;
++    EVSet *target_sf_evset;
++};
++
++int measure_performance(EVSet *evset) {
++    u32 n_repeat = 1000, aux;
++    i64 para_lat = 0;
++    u64 end_tsc, start, end;
++
++    prime_skx_sf_evset_para(evset, array_repeat, l2_repeat);
++    start = _timer_start();
++    for (u32 i = 0; i < n_repeat * 10; i++) {
++        probe_skx_sf_evset_para(evset, &end_tsc, &aux);
++    }
++    end = _timer_end();
++    para_lat = (end - start) / n_repeat / 10;
++
++    _info("Para. Resolution: %lu cycles\n", para_lat);
++    return false;
++}
++
++EVSet ***build_l2_evsets_all() {
++    u64 start = time_ns();
++    size_t l2_cnt;
++    EVCands *l2_evcands =
++        evcands_new(detected_l2, &def_l2_ev_config.cands_config, NULL);
++    if (!l2_evcands) {
++        _error("Failed to allocate L2 evcands\n");
++        return NULL;
++    }
++
++    if (evcands_populate(0x0, l2_evcands, &def_l2_ev_config.cands_config)) {
++        _error("Failed to populate L2 evcands\n");
++        return NULL;
++    }
++
++    EVSet **evsets = NULL;
++    for (u32 i = 0; i < 5; i++) {
++        _info("Building L2 evset, iter=%u\n", i);
++        evsets = build_evsets_at(0x0, &def_l2_ev_config, detected_l2,
++                                 l2_evcands, &l2_cnt, NULL, NULL, NULL, 0);
++        bool has_fail = false;
++        for (size_t i = 0; i < l2_cnt; i++) {
++            if (!evsets[i] || !evsets[i]->addrs ||
++                evsets[i]->size < detected_l2->n_ways) {
++                has_fail = true;
++            }
++        }
++
++        if (has_fail) goto l2_err;
++
++        u32 l2_test = 0;
++        for (size_t i = 0; i < l2_cnt; i++) {
++            if (!evsets[i] || !evsets[i]->addrs) continue;
++            l2_test += evset_self_test(evsets[i]) == EV_POS;
++        }
++
++        if (l2_test != cache_uncertainty(detected_l2)) goto l2_err;
++
++        l2_test = 0;
++        for (size_t i = 0; i < l2_cnt - 1; i++) {
++            for (size_t j = i + 1; j < l2_cnt; j++) {
++                u8 *ptr = evsets[j]->addrs[0];
++                l2_test += generic_evset_test(ptr, evsets[i]) == EV_NEG;
++            }
++        }
++
++        if (l2_test == (l2_cnt - 1) * l2_cnt / 2)  break;
++
++    l2_err:
++        evsets = NULL;
++        _error("Failed to build L2 evset, iter=%u\n", i);
++    }
++
++    if (!evsets) {
++        _error("Cannot build L2 ev set for all uncertain sets\n");
++        return NULL;
++    }
++
++    if (cache_oracle_inited()) {
++        u32 cnts[16] = {0};
++        for (u32 i = 0; i < 16; i++) {
++            u32 l2_set = cache_set_idx(evsets[i]->addrs[0], detected_l2) >> 6;
++            cnts[l2_set] += 1;
++        }
++
++        bool succ = true;
++        for (u32 i = 0; i < 16; i++) {
++            if (cnts[i] != 1) {
++                printf("No or multiple evset at set %#x (%u)\n", i, cnts[i]);
++                succ = false;
++            }
++        }
++        if (succ) {
++            printf("L2 EVSET pass!\n");
++        }
++    }
++
++    EVSet ***l2evset_complex = calloc(NUM_OFFSETS, sizeof(*l2evset_complex));
++    l2evset_complex[0] = evsets;
++    for (u32 n = 1; n < NUM_OFFSETS; n++) {
++        l2evset_complex[n] = calloc(l2_cnt, sizeof(EVSet *));
++        for (u32 i = 0; i < l2_cnt; i++) {
++            l2evset_complex[n][i] = evset_shift(evsets[i], CL_SIZE * n);
++        }
++    }
++    u64 end = time_ns();
++    _info("L2 Complex: %luus;\n", (end - start) / 1000);
++    return l2evset_complex;
++}
++
++EVCands ***build_evcands_all(EVBuildConfig *conf, EVSet ***l2evsets) {
++    u64 start, end;
++    start = time_ns();
++    EVCands *base_cands = evcands_new(detected_l3, &conf->cands_config, NULL);
++    if (!base_cands) {
++        _error("Failed to allocate EVB\n");
++        return NULL;
++    }
++    end = time_ns();
++    _info("EVCands Complex Alloc: %luus;\n", (end - start) / 1000);
++
++    start = time_ns();
++    EVCands ***cands_complex = calloc(NUM_OFFSETS, sizeof(*cands_complex));
++    for (u32 n = 0; n < NUM_OFFSETS; n++) {
++        u32 offset = n * CL_SIZE;
++        cands_complex[n] = calloc(num_l2sets, sizeof(EVCands *));
++        for (u32 i = 0; i < num_l2sets; i++) {
++            if (n == 0) {
++                if (l2_filter) {
++                    conf->cands_config.filter_ev = l2evsets[n][i];
++                } else {
++                    conf->cands_config.filter_ev = NULL;
++                }
++                EVCands *cands = evcands_new(detected_l3, &conf->cands_config,
++                                             base_cands->evb);
++                if (!cands) {
++                    return NULL;
++                }
++
++                if (evcands_populate(offset, cands, &conf->cands_config)) {
++                    return NULL;
++                }
++                cands_complex[n][i] = cands;
++            } else {
++                cands_complex[n][i] =
++                    evcands_shift(cands_complex[0][i], offset);
++            }
++        }
++    }
++    end = time_ns();
++    _info("EVCands Complex Populate: %luus;\n", (end - start) / 1000);
++    return cands_complex;
++}
++
++int build_sf_evset_all(u32 n_offset, struct victim *victims) {
++    EVSet ***l2evsets = build_l2_evsets_all();
++    if (!l2evsets) {
++        _error("Failed to build L2 evset complex\n");
++        return EXIT_FAILURE;
++    }
++
++    EVBuildConfig sf_config;
++    default_skx_sf_evset_build_config(&sf_config, NULL, NULL, &hctrl);
++    sf_config.algorithm = evalgo;
++    sf_config.cands_config.scaling = cands_scaling;
++    sf_config.algo_config.verify_retry = max_tries;
++    sf_config.algo_config.max_backtrack = max_backtrack;
++    sf_config.algo_config.retry_timeout = max_timeout;
++    sf_config.algo_config.ret_partial = true;
++    sf_config.algo_config.prelim_test = true;
++    sf_config.algo_config.extra_cong = extra_cong;
++
++    EVCands ***sf_cands = build_evcands_all(&sf_config, l2evsets);
++    if (!sf_cands) {
++        _error("Failed to allocate or filter SF candidates\n");
++        return EXIT_FAILURE;
++    }
++
++    reset_evset_stats();
++
++    start_helper_thread(sf_config.test_config.hctrl);
++
++    EVSet ****sfevset_complex = calloc(NUM_OFFSETS, sizeof(*sfevset_complex));
++    if (!sfevset_complex) {
++        _error("Failed to allocate SF complex\n");
++        return EXIT_FAILURE;
++    }
++
++    for (u32 n = 0; n < NUM_OFFSETS; n++) {
++        sfevset_complex[n] =
++            calloc(num_l2sets, sizeof(**sfevset_complex));
++        if (!sfevset_complex[n]) {
++            _error("Failed to allocate SF sub-complex\n");
++            return EXIT_FAILURE;
++        }
++    }
++
++    _info("About to start evset construction\n");
++
++    cache_param *lower_cache = NULL;
++    EVBuildConfig *lower_conf = NULL;
++    size_t n_lower_evsets = 0;
++    if (!l2_filter) {
++        lower_cache = detected_l2;
++        lower_conf = &def_l2_ev_config;
++        n_lower_evsets = cache_uncertainty(detected_l2);
++    }
++
++    u64 start = time_ns(), end;
++    for (u32 c = 0; c < n_offset; c++) {
++        u32 n = victims[c].idx;
++        u32 offset = victims[c].offset;
++        for (u32 i = 0; i < num_l2sets; i++) {
++            sf_config.test_config.lower_ev = l2evsets[n][i];
++            EVSet **sf_evsets = build_evsets_at(
++                offset, &sf_config, detected_l3, sf_cands[n][i], &l3_cnt,
++                lower_cache, lower_conf, l2evsets[n], n_lower_evsets);
++            sfevset_complex[n][i] = sf_evsets;
++            if (!sf_evsets) {
++                _error("No sf evsets are built!\n");
++            }
++
++            if (total_runtime_limit &&
++                ((time_ns() - start) / 1e9 >= total_runtime_limit * 60)) {
++                _error("Timeout break!\n");
++                goto timeout_break;
++            }
++        }
++        _info("Offset %#x finished\n", offset);
++    }
++
++timeout_break:
++    end = time_ns();
++    _info("Finished evset construction\n");
++    _info("L3 Duration: %.3fms\n", (end - start) / 1e6);
++    pprint_evset_stats();
++
++    for (u32 c = 0; c < n_offset; c++) {
++        u32 n = victims[c].idx;
++        size_t offset_succ = 0, offset_sf_succ = 0, offset_calibrate_succ = 0, offset_measure_performance_succ = 0;
++        for (u32 i = 0; i < num_l2sets; i++) {
++            if (!sfevset_complex[n][i]) continue;
++            for (u32 j = 0; j < l3_cnt; j++) {
++                EVSet *sf_evset = sfevset_complex[n][i][j];
++                if (!sf_evset || !sf_evset->addrs) continue;
++                sf_evset->valid = false;
++
++                EVTestRes llc_test = evset_self_precise_test(sf_evset);
++                if (llc_test != EV_POS) continue;
++                ++offset_succ;
++
++                sf_evset->config->test_config_alt.foreign_evictor = true;
++                // if (sf_evset->size > SF_ASSOC + 1) sf_evset->size = SF_ASSOC + 1;
++
++                EVTestRes sf_test = EV_NEG;
++                sf_test = evset_self_precise_test_alt(sf_evset);
++                if (sf_test != EV_POS) continue;
++                ++offset_sf_succ;
++                
++                sf_evset->para_threshold = 0;
++                sf_evset->para_threshold = evset_self_calibrate_para_probe_lat(sf_evset, array_repeat, l2_repeat, bad_threshold_ratio);  // check if this works, otherwise with sf_evset->size > SF_ASSOC + 1
++                if (sf_evset->para_threshold <= 0) continue;
++                ++offset_calibrate_succ;
++                
++                int measure_performance_res = 1;
++                measure_performance_res = measure_performance(sf_evset);
++                if (measure_performance_res) continue;
++                ++offset_measure_performance_succ;
++
++                sf_evset->valid = true;
++            }
++        }
++        _info("Offset %#5lx: %lu/%lu/%lu/%lu/%lu (LLC/SF/Calibration/Perfomance/Expecting)\n", n * CL_SIZE,
++            offset_succ, offset_sf_succ, offset_calibrate_succ, offset_measure_performance_succ, cache_uncertainty(detected_l3));
++        victims[c].sf_evsets = sfevset_complex[n];
++    }
++
++    stop_helper_thread(sf_config.test_config.hctrl);
++    return EXIT_SUCCESS;
++}
++
++static u64 switched_thresh = 20000; // cycles
++
++static size_t monitor_para(EVSet *sf_evset, cache_acc_rec *recv_recs,
++                           sender_switched_out *switch_recs, size_t max_recv) {
++    u64 n_recvs = 0, iters = 0, end, n_switches = 0;
++    u32 aux, last_aux;
++    i64 threshold = sf_evset->para_threshold;
++
++    _rdtscp_aux(&last_aux);
++    flush_evset(sf_evset);
++    _lfence();
++    prime_skx_sf_evset_para(sf_evset, array_repeat, l2_repeat);
++    u64 end_tsc = _rdtsc() + len_tsc;
++    u64 last_tsc = _rdtsc();
++    while (n_recvs < max_recv && _rdtsc() < end_tsc) {
++        u64 now_tsc = _rdtsc();
++        bool switched_out = now_tsc - last_tsc > switched_thresh;
++
++        u64 lat = 0;
++        lat = probe_skx_sf_evset_para(sf_evset, &end, &aux);
++        bool spurious =
++            (aux != last_aux) || lat > detected_cache_lats.interrupt_thresh;
++
++        if (spurious || lat > threshold) {
++            prime_skx_sf_evset_para(sf_evset, array_repeat, l2_repeat);
++            if (!spurious) {
++                _mfence();
++                _lfence();
++                u32 blindspot = _rdtscp_aux(&aux) - end;
++                recv_recs[n_recvs++] = (cache_acc_rec){.tsc = end,
++                                                       .iters = iters,
++                                                       .aux = aux,
++                                                       .lat = lat,
++                                                       .blindspot = blindspot};
++            }
++            last_aux = aux;
++        }
++
++        if (switched_out && n_switches < max_recv) {
++            switch_recs[n_switches++] =
++                (sender_switched_out){.start = last_tsc, .end = now_tsc};
++        }
++        last_tsc = now_tsc;
++
++        iters += 1;
++    }
++
++    return n_recvs;
++}
++
++int covert_recv(EVSet *sf_evset) {
++    int ret = EXIT_SUCCESS;
++
++    u64 max_recv = n_emits;
++    cache_acc_rec *recv_recs = calloc(max_recv, sizeof(*recv_recs));
++    if (!recv_recs) {
++        _error("Failed to allocate recv records\n");
++        ret = EXIT_FAILURE;
++        goto err;
++    }
++
++    sender_switched_out *switch_recs = calloc(max_recv, sizeof(*switch_recs));
++    if (!switch_recs) {
++        _error("Failed to allocate switched records\n");
++        ret = EXIT_FAILURE;
++        goto err;
++    }
++
++    size_t n_recvs = monitor_para(sf_evset, recv_recs, switch_recs, max_recv);
++
++    pprint_cache_acc_recs(recv_recs, n_recvs);
++err:
++    stop_helper_thread(&hctrl);
++    return ret;
++}
++
++volatile sig_atomic_t ready_set_go = 0;
++volatile sig_atomic_t target_evset_idx = -1;
++
++void handler(int sig, siginfo_t *si, void *unused) {
++    if (sig == SIGUSR1) {
++        if (si != NULL && si->si_code == SI_QUEUE) {
++            target_evset_idx = si->si_value.sival_int;
++        }
++        ready_set_go = true;
++    } else {
++        void *array[20];
++        size_t size;
++        size = backtrace(array, 20);
++        fprintf(stderr, "Error: signal %d:\n", sig);
++        fprintf(stderr, "Segfault at address: %p\n", si->si_addr);
++        backtrace_symbols_fd(array, size, STDERR_FILENO);
++        exit(1);
++    }
++}
++
++int main(int argc, char **argv) {
++    struct sigaction sa;
++
++    memset(&sa, 0, sizeof(struct sigaction));
++    sigemptyset(&sa.sa_mask);
++    sa.sa_sigaction = handler;
++    sa.sa_flags   = SA_SIGINFO;
++
++    sigaction(SIGSEGV, &sa, NULL);
++    sigaction(SIGFPE, &sa, NULL);
++    sigaction(SIGUSR1, &sa, NULL);
++
++    u32 n_offset = 0;
++    struct victim victims[NUM_OFFSETS] = {0};
++
++    int opt, opt_idx;
++    static struct option long_opts[] = {       
++        {"no-filter", no_argument, NULL, 'f'},
++        {"cands-scale", required_argument, NULL, 'C'},
++        {"max-backtrack", required_argument, NULL, 'B'},
++        {"max-tries", required_argument, NULL, 'R'},
++        {"timeout", required_argument, NULL, 'T'},
++        {"algorithm", required_argument, NULL, 'A'},
++        {"total-run-time-limit", required_argument, NULL, 'L'},
++        {"offsets", required_argument, NULL, 'o'},
++        {"num-emits", required_argument, NULL, 'n'},
++        {"time", required_argument, NULL, 'l'},
++        {0, 0, 0, 0}
++    };
++
++    char *algo_name = "default";
++    while ((opt = getopt_long(argc, argv, "fC:B:R:T:A:L:o:n:l:", long_opts,
++                              &opt_idx)) != -1) {
++        switch (opt) {
++            case 'f': l2_filter = false; break;
++            case 'C': cands_scaling = strtod(optarg, NULL); break;
++            case 'B': max_backtrack = strtoull(optarg, NULL, 10); break;
++            case 'R': max_tries = strtoull(optarg, NULL, 10); break;
++            case 'T': max_timeout = strtoull(optarg, NULL, 10); break;
++            case 'A': algo_name = optarg; break;
++            case 'L': total_runtime_limit = strtoull(optarg, NULL, 10); break;
++            case 'o': {
++                char *token = strtok(optarg, ",");
++                while (token != NULL && n_offset < NUM_OFFSETS) {
++                    u32 idx = strtoul(token, NULL, 10);
++                    victims[n_offset].idx = idx;
++                    u32 offset = (idx % NUM_OFFSETS) * CL_SIZE;
++                    victims[n_offset].offset = offset;
++                    u8 *page = mmap_shared_init(NULL, PAGE_SIZE, 'a');
++                    if (!page) {
++                        _error("Failed to allocate a target page\n");
++                        return EXIT_FAILURE;
++                    }
++                    victims[n_offset].target = page + offset;
++                    n_offset += 1;
++                    token = strtok(NULL, ",");
++                }
++                break;
++            }
++            case 'n': n_emits = strtoull(optarg, NULL, 10); break;
++            case 'l': len_tsc = strtoull(optarg, NULL, 10); break;
++            default: _error("Unknown option %c\n", opt); return EXIT_FAILURE;
++        }
++    }
++
++    evalgo = parse_evset_algo(algo_name);
++    if (evalgo == EVSET_ALGO_INVALID) {
++        _error("Invalid evset construction algorithm: %s\n", algo_name);
++        return EXIT_FAILURE;
++    }
++
++    _info("Algorithm: %s\n", algo_name);
++
++    srand(time(NULL));
++    if (cache_env_init(1)) {
++        _error("Failed to initialize cache env!\n");
++        return EXIT_FAILURE;
++    }
++    num_l2sets = cache_uncertainty(detected_l2);
++    if (!l2_filter) num_l2sets = 1;
++
++    extra_cong = SF_ASSOC - detected_l3->n_ways;
++    cache_oracle_init();
++    int ret = build_sf_evset_all(n_offset, victims);
++    cache_oracle_cleanup();
++    if (ret) return EXIT_FAILURE;
++
++    for (u32 c = 0; c < n_offset; c++) {
++        _info("ready to scan\n");
++        EVSet ***sf_evsets = victims[c].sf_evsets;
++        EVSet *target_evset = NULL;
++        while (1) {
++            while (!ready_set_go);
++            if (target_evset_idx == -1) {
++                for (u32 i = 0; i < num_l2sets; i++) {
++                    if (!sf_evsets[i]) continue;
++                    for (u32 j = 0; j < l3_cnt; j++) {
++                        EVSet *sf_evset = sf_evsets[i][j];
++                        if (!sf_evset || !sf_evset->addrs || !sf_evset->valid) continue;
++                        covert_recv(sf_evset);
++                    }
++                }
++            } else {
++                if (target_evset == NULL) {  // TODO better way of indexing valid evsets
++                    int t = 0;
++                    for (u32 i = 0; i < num_l2sets; i++) {
++                        if (!sf_evsets[i]) continue;
++                        for (u32 j = 0; j < l3_cnt; j++) {
++                            EVSet *sf_evset = sf_evsets[i][j];
++                            if (!sf_evset || !sf_evset->addrs || !sf_evset->valid) continue;
++                            if (t == target_evset_idx) target_evset = sf_evset;
++                            t += 1;
++                        }
++                    }
++                }
++                covert_recv(target_evset);
++            }
++            ready_set_go = false;
++            _info("scan complete\n");
++        }
++    }
++    return EXIT_SUCCESS;
++}
+diff --git a/src/osc-covert.c b/src/osc-covert.c
+index 4edc1a5..7b20265 100644
+--- a/src/osc-covert.c
++++ b/src/osc-covert.c
+@@ -4,11 +4,11 @@
+ #include "cache/cache.h"
+ #include <getopt.h>
+ 
+-static u64 n_emits = 100, recv_scale = 20, emit_interval = 100000;
++static u64 batch_size = 10, n_emits = 100, recv_scale = 20, emit_interval = 100000;
+ static bool secret_access = false, use_prime_scope = false, use_sense = false,
+             monitor_only = false, ptr_chase = false;
+ static double secret_timing_scale = 1.0, bad_threshold_ratio = 0.08;
+-static u32 max_retry = 10, l2_repeat = 1, array_repeat = 12;
++static u32 max_retry = 10, l2_repeat = 1, array_repeat = 12, pg_offset = 0;
+ 
+ static u8 *target = NULL;
+ static helper_thread_ctrl hctrl;
+@@ -92,9 +92,15 @@ EVSet *prepare_evsets() {
+     default_skx_sf_evset_build_config(&sf_config, NULL, l2_evset, &hctrl);
+     sf_config.algo_config.extra_cong = SF_ASSOC - detected_l3->n_ways;
+ 
++    // sf_config.algorithm = EVSET_ALGO_LAST_STRAW_DEV;
++    // sf_config.cands_config.scaling = 6;
++    // sf_config.algo_config.verify_retry = 20;
++    // sf_config.algo_config.max_backtrack = 40;
++    // sf_config.algo_config.retry_timeout = 0;
++
+     EVSet *sf_evset = build_skx_sf_EVSet(target, &sf_config, NULL);
+     helper_sf_evset = build_skx_sf_EVSet(target, &sf_config, NULL);
+-
++    
+     if (!check_and_set_sf_evset(sf_evset)) {
+         _error("Failed to build the main SF evset\n");
+         return NULL;
+@@ -133,7 +139,7 @@ EVSet *prepare_evsets() {
+ 
+ struct covert_emit_rec {
+     u64 tsc;
+-    u32 aux, lat;
++    u32 aux, lat, bound;
+ };
+ 
+ struct psender_ctrl {
+@@ -147,7 +153,7 @@ void *covert_send(void *arg) {
+     struct psender_ctrl *pctrl = arg;
+     pthread_barrier_wait(pctrl->barrier);
+ 
+-    u64 long_interval = emit_interval * secret_timing_scale;
++    // u64 long_interval = emit_interval * secret_timing_scale;
+ 
+     _clflush(target);
+     _lfence();
+@@ -160,19 +166,15 @@ void *covert_send(void *arg) {
+     _lfence();
+     for (u32 i = 0; i < n_emits; i++) {
+         u64 interval = emit_interval;
+-        if (rand() % 2) {
+-            interval = long_interval;
+-        }
+-
+         while (_rdtsc() - tsc < interval);
+         tsc = _rdtscp_aux(&aux);
+ 
+-        if (!secret_access || rand() % 2) {
++        if (!secret_access ||  i % 2 || rand() % 2) {
+             u64 after;
+             u64 lat = _time_maccess_aux(target, after, aux);
+-            pctrl->emit_recs[i] = (struct covert_emit_rec){tsc, aux, lat};
++            pctrl->emit_recs[i] = (struct covert_emit_rec){tsc, aux, lat, i % 2};
+         } else {
+-            pctrl->emit_recs[i] = (struct covert_emit_rec){tsc, aux, 0};
++            pctrl->emit_recs[i] = (struct covert_emit_rec){tsc, aux, 0, 0};
+         }
+     }
+     pctrl->finished = true;
+@@ -378,7 +380,7 @@ int covert_recv() {
+     size_t n_switches = 0;
+     for (n_switches = 0; n_switches < max_recv; n_switches++) {
+         if (switch_recs[n_switches].start) {
+-            printf("Switched: start: %lu; end: %lu\n", switch_recs[n_switches].start,
++            _info("Switched: start: %lu; end: %lu\n", switch_recs[n_switches].start,
+                    switch_recs[n_switches].end);
+         } else {
+             break;
+@@ -392,8 +394,8 @@ int covert_recv() {
+         u64 ridx = 0;
+         for (u64 c = 0; c < n_emits; c++) {
+             struct covert_emit_rec *er = &sender_ctrl.emit_recs[c];
+-            printf("Emit %2lu: tsc: %lu; aux: %u; lat: %u; bit: %u\n", c,
+-                   er->tsc, er->aux, er->lat, er->lat > 0);
++            _info("Emit %2lu: tsc: %lu; aux: %u; lat: %u; bit: %u; bound: %u\n", c,
++                er->tsc, er->aux, er->lat, er->lat > 0, er->bound); 
+             evicted += er->lat > detected_cache_lats.l2_thresh;
+             if (er->lat > 0) {
+                 emitted += 1;
+@@ -451,10 +453,12 @@ int main(int argc, char **argv) {
+         {"num-emits", required_argument, NULL, 'n'},
+         {"rec-scale", required_argument, NULL, 'r'},
+         {"secret-time-scale", required_argument, NULL, 't'},
++        {"offset", required_argument, NULL, 'o'},
++        {"batch-size", required_argument, NULL, 'b'},
+         {0, 0, 0, 0}
+     };
+ 
+-    while ((opt = getopt_long(argc, argv, "apsmci:n:r:t:", long_opts, &opt_idx)) != -1) {
++    while ((opt = getopt_long(argc, argv, "apsmci:n:r:t:o:b:", long_opts, &opt_idx)) != -1) {
+         switch (opt) {
+             case 'a': secret_access = true; break;
+             case 'p': use_prime_scope = true; break;
+@@ -462,9 +466,11 @@ int main(int argc, char **argv) {
+             case 'm': monitor_only = true; break;
+             case 'c': ptr_chase = true; break;
+             case 'i': emit_interval = strtoull(optarg, NULL, 10); break;
+-            case 'n': n_emits = strtoull(optarg, NULL, 10); break;
++            case 'n': n_emits = strtoull(optarg, NULL, 10); break;  // TODO check if same as num-recs
+             case 'r': recv_scale = strtoull(optarg, NULL, 10); break;
+             case 't': secret_timing_scale = strtod(optarg, NULL); break;
++            case 'o': pg_offset = strtoul(optarg, NULL, 10); break;
++            case 'b': batch_size = strtoull(optarg, NULL, 10); break;
+             default: _error("Unknown option %c\n", opt); return EXIT_FAILURE;
+         }
+     }
+@@ -479,12 +485,17 @@ int main(int argc, char **argv) {
+         return EXIT_FAILURE;
+     }
+     srand(time(NULL));
+-    u32 offset = (rand() % (PAGE_SIZE / CL_SIZE)) * CL_SIZE;
++    u32 offset = (pg_offset % (PAGE_SIZE / CL_SIZE)) * CL_SIZE;
+     target = page + offset;
+ 
+     if (cache_env_init(1)) {
+         _error("Failed to initialize cache env!\n");
+         return EXIT_FAILURE;
+     }
+-    return covert_recv();
++
++    for (u64 i=0; i<batch_size; i++) {
++        covert_recv();
++    }
++    _info("scan complete\n");
++    return 0;
+ }
+-- 
+2.39.2
+

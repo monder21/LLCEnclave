@@ -1,0 +1,13 @@
+FROM ubuntu:24.04
+
+COPY LLCFeasible /bin/LLCFeasible
+COPY ecdsa /bin/ecdsa
+
+RUN chmod +x /bin/LLCFeasible/build/ladder \
+    /bin/ecdsa/ossl/openssl \
+    /bin/ecdsa/ossl/openssl_patched
+
+RUN mkdir -p /usr/local/ssl && printf "openssl_conf = openssl_init\n\n[openssl_init]\n" > /usr/local/ssl/openssl.cnf
+
+WORKDIR /bin
+CMD ["/bin/${cmd_path}"${cmd_args}]
